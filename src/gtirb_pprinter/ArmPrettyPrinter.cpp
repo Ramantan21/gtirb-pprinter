@@ -14,6 +14,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "ArmPrettyPrinter.hpp"
+#include <iomanip>
+#include <set>
 #include "AuxDataSchema.hpp"
 #include "AuxDataUtils.hpp"
 #include "StringUtils.hpp"
@@ -290,6 +292,19 @@ void ArmPrettyPrinter::fixupInstruction(const gtirb::CodeBlock& block,
   }
 }
 
+// "bl", "blx" with an optional condition: these exist in one size only.
+static bool isBlOrBlx(const std::string& Op) {
+  if (Op.rfind("bl", 0) != 0)
+    return false;
+  std::string Rest = Op.substr(2);
+  if (!Rest.empty() && Rest[0] == 'x')
+    Rest = Rest.substr(1);
+  static const std::set<std::string> Conds{
+      "",   "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl",
+      "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"};
+  return Conds.count(Rest) > 0;
+}
+
 void ArmPrettyPrinter::printInstruction(std::ostream& os,
                                         const gtirb::CodeBlock& block,
                                         const cs_insn& inst,
@@ -310,6 +325,161 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
     return (std::find(std::begin(it_instrs), std::end(it_instrs), i) !=
             std::end(it_instrs));
   };
+
+  // Thumb printing fixes (2026-12-02, fixing_code_data_separation step 19).
+  const bool Thumb = block.getDecodeMode() == gtirb::DecodeMode::Thumb;
+  bool Raw = false;
+  if (Thumb) {
+    // 1. IT blocks. Capstone decodes each code block on its own, so an
+    // instruction of an IT block that continues in the next code block is
+    // decoded without its condition; and GNU as refuses 16-bit instructions
+    // inside an "IT AL" block (e.g. "itttt al; orr r2,r5"). Such instructions
+    // are printed as their encoding (.inst), which keeps the original bytes.
+    if (ItRemaining > 0 && inst.address == ItNextAddr) {
+      ItRemaining--;
+      if (ItAl || &block != ItBlock)
+        Raw = true;
+    } else {
+      ItRemaining = 0;
+    }
+    ItNextAddr = inst.address + inst.size;
+    if (isItInstr(opcode)) {
+      ItRemaining = opcode.size() - 1;
+      ItAl = inst.detail->arm.cc == ARM_CC_AL;
+      ItBlock = &block;
+      // 1b (step 20). An IT whose instructions do not all lie in this code
+      // block (ddisasm ended the block before them, data follows): GNU as
+      // gives the open IT slots to the next instruction it meets, e.g.
+      // "itee vc; strvc.n ..; bkpt.n" + .byte lines + "push.n" -> "push not
+      // allowed in IT block" (BME-100). Print the IT and its instructions as
+      // encodings (ItAl makes the printer do that for the instructions).
+      uint64_t Next = inst.address + inst.size -
+                      static_cast<uint64_t>(*block.getAddress());
+      size_t Fit = 0;
+      if (Next < block.getSize()) {
+        cs_insn* Insns = nullptr;
+        Fit = cs_disasm(this->csHandle, block.rawBytes<uint8_t>() + Next,
+                        block.getSize() - Next, inst.address + inst.size,
+                        ItRemaining, &Insns);
+        if (Fit > 0)
+          cs_free(Insns, Fit);
+      }
+      if (Fit < ItRemaining) {
+        ItAl = true;
+        Raw = true;
+      }
+    }
+    // 5 (step 20). Co-processor loads and stores (LDC, STC, LDC2, STC2 and the
+    // L forms): Capstone prints the unindexed form "[Rn], {option}" as
+    // "[Rn], #option", which GNU as reads as a byte offset ("co-processor
+    // offset out of range"). "hint #N" for an N without a name: GNU as has no
+    // "hint" mnemonic in Thumb ("bad instruction"). Printed as encodings.
+    switch (inst.id) {
+    case ARM_INS_LDC:
+    case ARM_INS_LDC2:
+    case ARM_INS_LDC2L:
+    case ARM_INS_LDCL:
+    case ARM_INS_STC:
+    case ARM_INS_STC2:
+    case ARM_INS_STC2L:
+    case ARM_INS_STCL:
+      Raw = true;
+      break;
+    default:
+      break;
+    }
+    // Only the nameless hints: Capstone gives nop, yield, wfe, wfi, sev the
+    // same id (ARM_INS_HINT), and those GNU as writes back identically.
+    if (opcode.rfind("hint", 0) == 0)
+      Raw = true;
+    // 32-bit LDM/STM (LDMIA, LDMDB, STMIA, STMDB, also PUSH.W/POP.W) with fewer
+    // than 2 registers: UNPREDICTABLE (A7.7.41, A7.7.160: "BitCount(registers)
+    // < 2"), and GNU as writes "stmdb sp!, {r0}" as "str.w r0, [sp, #-4]!"
+    // (BBFW_2.1.1.7, BB_Project).
+    if (inst.size == 4) {
+      uint32_t Hw1 = inst.bytes[0] | (uint32_t(inst.bytes[1]) << 8);
+      uint32_t Hw2 = inst.bytes[2] | (uint32_t(inst.bytes[3]) << 8);
+      uint32_t Op = (Hw1 >> 7) & 3;
+      if ((Hw1 & 0xFE40) == 0xE800 && (Op == 1 || Op == 2) &&
+          __builtin_popcount(Hw2) < 2)
+        Raw = true;
+    }
+    // 2. "adr" without a symbol: GNU as reads "adr rX, #N" as the absolute
+    // address N. Print the encoding instead.
+    if (inst.id == ARM_INS_ADR &&
+        block.getByteInterval()->getSymbolicExpression(
+            ea - *block.getByteInterval()->getAddress()) == nullptr)
+      Raw = true;
+    // 2b. 16-bit ADD/SUB that GNU as encodes differently from the original:
+    // ADD/SUB (immediate) T1 "adds rd, rn, #imm3" with rd == rn becomes T2
+    // "adds rdn, #imm8"; ADD (register) T2 "add rdn, rm" with two low
+    // registers becomes T1 inside an IT block. Same size, other bytes.
+    if (inst.size == 2) {
+      uint32_t Hw = inst.bytes[0] | (uint32_t(inst.bytes[1]) << 8);
+      if ((Hw & 0xFC00) == 0x1C00 && (Hw & 0x7) == ((Hw >> 3) & 0x7))
+        Raw = true;
+      if ((Hw & 0xFF00) == 0x4400 && ((Hw >> 7) & 1) == 0 &&
+          ((Hw >> 3) & 0xF) < 8)
+        Raw = true;
+      // BX/BLX (register) whose low bits, which should be zero, are not:
+      // Capstone still prints "bx rM", GNU as writes them as zero.
+      if ((Hw & 0xFF00) == 0x4700 && (Hw & 0x7) != 0)
+        Raw = true;
+      // Step 20: CMP (register) T2 with two low registers (UNPREDICTABLE,
+      // A7.7.28): GNU as writes "cmp r0, r3" as T1 (0x42xx).
+      if ((Hw & 0xFF00) == 0x4500 && ((Hw >> 7) & 1) == 0 &&
+          ((Hw >> 3) & 0xF) < 8)
+        Raw = true;
+    }
+    // Step 20: 32-bit data processing (shifted register) with bit 15 of the
+    // second halfword set, which must be 0: Capstone ignores it, GNU as writes
+    // 0 ("rsb.w r4, sb, sl, lsl #2", nrf52810_app).
+    if (inst.size == 4) {
+      uint32_t Hw1 = inst.bytes[0] | (uint32_t(inst.bytes[1]) << 8);
+      uint32_t Hw2 = inst.bytes[2] | (uint32_t(inst.bytes[3]) << 8);
+      if ((Hw1 & 0xFE00) == 0xEA00 && (Hw2 & 0x8000))
+        Raw = true;
+      // DMB, DSB, ISB with an option other than SY: the printer writes no
+      // option, GNU as then encodes SY ("dmb ish" -> "dmb.w" -> 0x8f5f, in
+      // freedrum and sensor, real code: GCC's __sync_synchronize).
+      if (Hw1 == 0xF3BF && (Hw2 & 0xFF80) == 0x8F00 && (Hw2 & 0xF) != 0xF)
+        Raw = true;
+    }
+    // 3. D16-D31 and Q registers: M-profile FPUs before Armv8.1-M do not have
+    // them, so an M-profile assembler refuses them, although library code
+    // contains them (e.g. libgcc's unwinder: vldmia r0, {d16-d31}).
+    for (int I = 0; I < inst.detail->arm.op_count; I++) {
+      const cs_arm_op& Op = inst.detail->arm.operands[I];
+      if (Op.type == ARM_OP_REG &&
+          ((Op.reg >= ARM_REG_D16 && Op.reg <= ARM_REG_D31) ||
+           (Op.reg >= ARM_REG_Q0 && Op.reg <= ARM_REG_Q15)))
+        Raw = true;
+    }
+  }
+  if (Raw) {
+    std::ios_base::fmtflags Flags(InstructLine.flags());
+    uint32_t Hw1 = inst.bytes[0] | (uint32_t(inst.bytes[1]) << 8);
+    InstructLine << "  " << (inst.size == 2 ? ".inst.n" : ".inst.w") << " 0x"
+                 << std::hex << std::setfill('0') << std::setw(4) << Hw1;
+    if (inst.size == 4) {
+      uint32_t Hw2 = inst.bytes[2] | (uint32_t(inst.bytes[3]) << 8);
+      InstructLine << std::setw(4) << Hw2;
+    }
+    InstructLine.flags(Flags);
+    printCommentableLine(InstructLine, os, ea);
+    os << '\n';
+    return;
+  }
+  // 4. Instruction size. A Thumb instruction that exists in a 2-byte and a
+  // 4-byte form is printed with the size it had (.n / .w); otherwise the
+  // assembler may pick the other size, which moves all code after it, and
+  // then cbz/cbnz, tbb tables and 2-byte ldr can no longer reach their
+  // targets. Not on VFP/NEON (v*), it, cbz/cbnz, bl/blx (one size only) and
+  // mnemonics that already carry a suffix.
+  if (Thumb && !isItInstr(opcode) && opcode.find('.') == std::string::npos &&
+      !opcode.empty() && opcode[0] != 'v' && opcode.rfind("cb", 0) != 0 &&
+      !isBlOrBlx(opcode))
+    opcode += inst.size == 2 ? ".n" : ".w";
 
   InstructLine << "  " << opcode;
   if (isItInstr(opcode)) {
@@ -701,6 +871,58 @@ void ArmPrettyPrinter::printOpImmediate(
       os << "#:lower16:";
     if (inst.id == ARM_INS_MOVT)
       os << "#:upper16:";
+    // movw of an address of Thumb code: GNU as gives a label in Thumb code
+    // its address without bit 0 (unless it is a function), so "label+1" when
+    // the original immediate is the label's low half + 1 (step 19).
+    if (inst.id == ARM_INS_MOV && s->Sym && op.type == ARM_OP_IMM) {
+      const auto* Block = s->Sym->getReferent<gtirb::CodeBlock>();
+      std::optional<gtirb::Addr> SymAddr = s->Sym->getAddress();
+      auto Info = aux_data::getElfSymbolInfo(*s->Sym);
+      bool IsFunction = Info && Info->Type == "FUNC";
+      if (Block && Block->getDecodeMode() == gtirb::DecodeMode::Thumb &&
+          SymAddr && !IsFunction) {
+        uint64_t Target = static_cast<uint64_t>(*SymAddr) + s->Offset;
+        if (static_cast<uint64_t>(op.imm) == ((Target + 1) & 0xffff)) {
+          gtirb::SymAddrConst Adjusted = *s;
+          Adjusted.Offset += 1;
+          this->printSymbolicExpression(os, &Adjusted, true);
+          return;
+        }
+      }
+    }
+    // adr to Thumb code: the original target (aligned PC +/- offset) may be
+    // the label's address + 1; GNU as would compute the even address (step 19).
+    // Step 20: for any label, also functions and labels ddisasm put on data.
+    // GNU as adds 1 to an adr itself only when the target is a Thumb function
+    // that is already defined (its label comes before the adr): then the
+    // printer must write 1 less. Seen: forward "adr.w r1, FUN_22405" lost bit
+    // 0 (bluetoothds, lrms: needs +1); backward "adr.w r0, FUN_1fb0d" got it
+    // from GNU as (Cue_Application: needs +0); backward "adr.w r2, FUN_4bbad"
+    // whose original is even (application.bin: needs -1).
+    if (inst.id == ARM_INS_ADR && s->Sym) {
+      std::optional<gtirb::Addr> SymAddr = s->Sym->getAddress();
+      if (SymAddr) {
+        uint64_t Target = static_cast<uint64_t>(*SymAddr) + s->Offset;
+        uint64_t Pc = (inst.address + 4) & ~uint64_t(3);
+        uint64_t Imm = static_cast<uint64_t>(op.imm < 0 ? -op.imm : op.imm);
+        bool Odd = (Pc + Imm == Target + 1) || (Pc - Imm == Target + 1);
+        bool Even = (Pc + Imm == Target) || (Pc - Imm == Target);
+        const auto* Block = s->Sym->getReferent<gtirb::CodeBlock>();
+        auto Info = aux_data::getElfSymbolInfo(*s->Sym);
+        bool GasAddsOne = Info && Info->Type == "FUNC" && Block &&
+                          Block->getDecodeMode() == gtirb::DecodeMode::Thumb &&
+                          static_cast<uint64_t>(*SymAddr) < inst.address;
+        if (Odd != Even) {
+          int64_t Delta = (Odd ? 1 : 0) - (GasAddsOne ? 1 : 0);
+          if (Delta != 0) {
+            gtirb::SymAddrConst Adjusted = *s;
+            Adjusted.Offset += Delta;
+            this->printSymbolicExpression(os, &Adjusted, true);
+            return;
+          }
+        }
+      }
+    }
     this->printSymbolicExpression(os, s, true);
   } else {
     if (op.type == ARM_OP_IMM)
@@ -804,6 +1026,74 @@ bool ArmPrettyPrinter::printSymbolReference(std::ostream& OS,
     return false;
   }
   return PrettyPrinterBase::printSymbolReference(OS, Symbol);
+}
+
+void ArmPrettyPrinter::printSymbolicData(
+    std::ostream& os,
+    const gtirb::ByteInterval::ConstSymbolicExpressionElement& SEE,
+    uint64_t Size, std::optional<std::string> Type) {
+  // A 4-byte value that points to Thumb code has bit 0 set. GNU as gives a
+  // label in Thumb code its address without bit 0 unless the symbol is a
+  // function (".type X, %function", printed for ELF type FUNC), so "label+1"
+  // is printed when the original value is the label's address + 1 and the
+  // symbol is not a function (2026-12-02, step 19).
+  const auto* S = std::get_if<gtirb::SymAddrConst>(&SEE.getSymbolicExpression());
+  const gtirb::ByteInterval* BI = SEE.getByteInterval();
+  if (S && S->Sym && Size == 4 && BI) {
+    const auto* Block = S->Sym->getReferent<gtirb::CodeBlock>();
+    std::optional<gtirb::Addr> SymAddr = S->Sym->getAddress();
+    uint64_t Off = SEE.getOffset();
+    if (Block && Block->getDecodeMode() == gtirb::DecodeMode::Thumb &&
+        SymAddr && Off + 4 <= BI->getInitializedSize()) {
+      auto Info = aux_data::getElfSymbolInfo(*S->Sym);
+      bool IsFunction = Info && Info->Type == "FUNC";
+      const uint8_t* P = BI->rawBytes<const uint8_t>() + Off;
+      uint64_t Orig = uint64_t(P[0]) | uint64_t(P[1]) << 8 |
+                      uint64_t(P[2]) << 16 | uint64_t(P[3]) << 24;
+      uint64_t Target = static_cast<uint64_t>(*SymAddr) + S->Offset;
+      if (!IsFunction && Orig == ((Target + 1) & 0xffffffff)) {
+        printSymbolicDataType(os, SEE, Size, Type);
+        os << " ";
+        m_accum_comment.clear();
+        gtirb::SymAddrConst Adjusted = *S;
+        Adjusted.Offset += 1;
+        printSymbolicExpression(os, &Adjusted, true);
+        return;
+      }
+    }
+  }
+  // The same for a difference "label1 - label2" (tables of relative offsets)
+  // whose original value is odd because label1 is Thumb code.
+  const auto* SA = std::get_if<gtirb::SymAddrAddr>(&SEE.getSymbolicExpression());
+  if (SA && SA->Sym1 && SA->Sym2 && SA->Scale == 1 && (Size == 4 || Size == 2) &&
+      BI && SEE.getOffset() + Size <= BI->getInitializedSize()) {
+    const auto* Block = SA->Sym1->getReferent<gtirb::CodeBlock>();
+    std::optional<gtirb::Addr> A1 = SA->Sym1->getAddress();
+    std::optional<gtirb::Addr> A2 = SA->Sym2->getAddress();
+    auto Info = aux_data::getElfSymbolInfo(*SA->Sym1);
+    bool IsFunction = Info && Info->Type == "FUNC";
+    if (Block && Block->getDecodeMode() == gtirb::DecodeMode::Thumb && A1 &&
+        A2 && !IsFunction) {
+      const uint8_t* P = BI->rawBytes<const uint8_t>() + SEE.getOffset();
+      uint64_t Orig = 0;
+      for (uint64_t I = 0; I < Size; I++)
+        Orig |= uint64_t(P[I]) << (8 * I);
+      uint64_t Mask = Size == 4 ? 0xffffffffULL : 0xffffULL;
+      uint64_t Value = static_cast<uint64_t>(static_cast<int64_t>(
+                           static_cast<uint64_t>(*A1) - static_cast<uint64_t>(*A2)) +
+                       SA->Offset);
+      if (Orig == ((Value + 1) & Mask)) {
+        printSymbolicDataType(os, SEE, Size, Type);
+        os << " ";
+        m_accum_comment.clear();
+        gtirb::SymAddrAddr Adjusted = *SA;
+        Adjusted.Offset += 1;
+        printSymbolicExpression(os, &Adjusted, true);
+        return;
+      }
+    }
+  }
+  ElfPrettyPrinter::printSymbolicData(os, SEE, Size, Type);
 }
 
 std::unique_ptr<PrettyPrinterBase>

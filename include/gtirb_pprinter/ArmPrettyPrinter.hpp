@@ -77,6 +77,18 @@ protected:
                             const gtirb::Symbol* symbol) override;
   void printSymExprSuffix(std::ostream& OS, const gtirb::SymAttributeSet& Attrs,
                           bool IsNotBranch = false) override;
+  void printSymbolicData(
+      std::ostream& os,
+      const gtirb::ByteInterval::ConstSymbolicExpressionElement& SEE,
+      uint64_t Size, std::optional<std::string> Type) override;
+
+private:
+  // IT block state, carried from instruction to instruction and from block to
+  // block (an IT block may continue in the next code block).
+  uint64_t ItRemaining = 0;
+  uint64_t ItNextAddr = 0;
+  bool ItAl = false;
+  const gtirb::CodeBlock* ItBlock = nullptr;
 };
 
 class ArmPrettyPrinterFactory : public ElfPrettyPrinterFactory {
