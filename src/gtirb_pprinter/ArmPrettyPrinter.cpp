@@ -326,15 +326,15 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
             std::end(it_instrs));
   };
 
-  // Thumb printing fixes (2026-12-02, fixing_code_data_separation step 19).
+  // Thumb: print as encodings (.inst) what GNU as would not write back with the
+  // same bytes.
   const bool Thumb = block.getDecodeMode() == gtirb::DecodeMode::Thumb;
   bool Raw = false;
   if (Thumb) {
-    // 1. IT blocks. Capstone decodes each code block on its own, so an
+    // IT blocks. Capstone decodes each code block on its own, so an
     // instruction of an IT block that continues in the next code block is
-    // decoded without its condition; and GNU as refuses 16-bit instructions
-    // inside an "IT AL" block (e.g. "itttt al; orr r2,r5"). Such instructions
-    // are printed as their encoding (.inst), which keeps the original bytes.
+    // decoded without its condition, and GNU as refuses 16-bit instructions
+    // inside an "IT AL" block (e.g. "itttt al; orr r2,r5").
     if (ItRemaining > 0 && inst.address == ItNextAddr) {
       ItRemaining--;
       if (ItAl || &block != ItBlock)
@@ -347,12 +347,10 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
       ItRemaining = opcode.size() - 1;
       ItAl = inst.detail->arm.cc == ARM_CC_AL;
       ItBlock = &block;
-      // 1b (step 20). An IT whose instructions do not all lie in this code
-      // block (ddisasm ended the block before them, data follows): GNU as
-      // gives the open IT slots to the next instruction it meets, e.g.
-      // "itee vc; strvc.n ..; bkpt.n" + .byte lines + "push.n" -> "push not
-      // allowed in IT block" (BME-100). Print the IT and its instructions as
-      // encodings (ItAl makes the printer do that for the instructions).
+      // An IT whose instructions do not all lie in this code block (data
+      // follows): GNU as would give the open IT slots to the next instruction
+      // it meets. The IT and its instructions are printed as encodings (ItAl
+      // does that for the instructions).
       uint64_t Next = inst.address + inst.size -
                       static_cast<uint64_t>(*block.getAddress());
       size_t Fit = 0;
@@ -369,11 +367,10 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
         Raw = true;
       }
     }
-    // 5 (step 20). Co-processor loads and stores (LDC, STC, LDC2, STC2 and the
-    // L forms): Capstone prints the unindexed form "[Rn], {option}" as
-    // "[Rn], #option", which GNU as reads as a byte offset ("co-processor
-    // offset out of range"). "hint #N" for an N without a name: GNU as has no
-    // "hint" mnemonic in Thumb ("bad instruction"). Printed as encodings.
+    // Co-processor loads and stores (LDC, STC, LDC2, STC2 and the L forms):
+    // Capstone prints the unindexed form "[Rn], {option}" as "[Rn], #option",
+    // which GNU as reads as a byte offset. "hint #N" without a name: GNU as has
+    // no "hint" mnemonic in Thumb.
     switch (inst.id) {
     case ARM_INS_LDC:
     case ARM_INS_LDC2:
@@ -392,10 +389,9 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
     // same id (ARM_INS_HINT), and those GNU as writes back identically.
     if (opcode.rfind("hint", 0) == 0)
       Raw = true;
-    // 32-bit LDM/STM (LDMIA, LDMDB, STMIA, STMDB, also PUSH.W/POP.W) with fewer
-    // than 2 registers: UNPREDICTABLE (A7.7.41, A7.7.160: "BitCount(registers)
-    // < 2"), and GNU as writes "stmdb sp!, {r0}" as "str.w r0, [sp, #-4]!"
-    // (BBFW_2.1.1.7, BB_Project).
+    // 32-bit LDM/STM (also PUSH.W/POP.W) with fewer than 2 registers is
+    // UNPREDICTABLE (A7.7.41, A7.7.160), and GNU as writes "stmdb sp!, {r0}"
+    // as "str.w r0, [sp, #-4]!".
     if (inst.size == 4) {
       uint32_t Hw1 = inst.bytes[0] | (uint32_t(inst.bytes[1]) << 8);
       uint32_t Hw2 = inst.bytes[2] | (uint32_t(inst.bytes[3]) << 8);
@@ -404,13 +400,13 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
           __builtin_popcount(Hw2) < 2)
         Raw = true;
     }
-    // 2. "adr" without a symbol: GNU as reads "adr rX, #N" as the absolute
+    // "adr" without a symbol: GNU as reads "adr rX, #N" as the absolute
     // address N. Print the encoding instead.
     if (inst.id == ARM_INS_ADR &&
         block.getByteInterval()->getSymbolicExpression(
             ea - *block.getByteInterval()->getAddress()) == nullptr)
       Raw = true;
-    // 2b. 16-bit ADD/SUB that GNU as encodes differently from the original:
+    // 16-bit ADD/SUB that GNU as encodes differently from the original:
     // ADD/SUB (immediate) T1 "adds rd, rn, #imm3" with rd == rn becomes T2
     // "adds rdn, #imm8"; ADD (register) T2 "add rdn, rm" with two low
     // registers becomes T1 inside an IT block. Same size, other bytes.
@@ -425,27 +421,25 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
       // Capstone still prints "bx rM", GNU as writes them as zero.
       if ((Hw & 0xFF00) == 0x4700 && (Hw & 0x7) != 0)
         Raw = true;
-      // Step 20: CMP (register) T2 with two low registers (UNPREDICTABLE,
+      // CMP (register) T2 with two low registers (UNPREDICTABLE,
       // A7.7.28): GNU as writes "cmp r0, r3" as T1 (0x42xx).
       if ((Hw & 0xFF00) == 0x4500 && ((Hw >> 7) & 1) == 0 &&
           ((Hw >> 3) & 0xF) < 8)
         Raw = true;
     }
-    // Step 20: 32-bit data processing (shifted register) with bit 15 of the
-    // second halfword set, which must be 0: Capstone ignores it, GNU as writes
-    // 0 ("rsb.w r4, sb, sl, lsl #2", nrf52810_app).
+    // 32-bit data processing (shifted register) with bit 15 of the second
+    // halfword set, which must be 0: Capstone ignores it, GNU as writes 0.
     if (inst.size == 4) {
       uint32_t Hw1 = inst.bytes[0] | (uint32_t(inst.bytes[1]) << 8);
       uint32_t Hw2 = inst.bytes[2] | (uint32_t(inst.bytes[3]) << 8);
       if ((Hw1 & 0xFE00) == 0xEA00 && (Hw2 & 0x8000))
         Raw = true;
       // DMB, DSB, ISB with an option other than SY: the printer writes no
-      // option, GNU as then encodes SY ("dmb ish" -> "dmb.w" -> 0x8f5f, in
-      // freedrum and sensor, real code: GCC's __sync_synchronize).
+      // option, so GNU as would encode SY.
       if (Hw1 == 0xF3BF && (Hw2 & 0xFF80) == 0x8F00 && (Hw2 & 0xF) != 0xF)
         Raw = true;
     }
-    // 3. D16-D31 and Q registers: M-profile FPUs before Armv8.1-M do not have
+    // D16-D31 and Q registers: M-profile FPUs before Armv8.1-M do not have
     // them, so an M-profile assembler refuses them, although library code
     // contains them (e.g. libgcc's unwinder: vldmia r0, {d16-d31}).
     for (int I = 0; I < inst.detail->arm.op_count; I++) {
@@ -470,7 +464,7 @@ void ArmPrettyPrinter::printInstruction(std::ostream& os,
     os << '\n';
     return;
   }
-  // 4. Instruction size. A Thumb instruction that exists in a 2-byte and a
+  // Instruction size. A Thumb instruction that exists in a 2-byte and a
   // 4-byte form is printed with the size it had (.n / .w); otherwise the
   // assembler may pick the other size, which moves all code after it, and
   // then cbz/cbnz, tbb tables and 2-byte ldr can no longer reach their
@@ -873,7 +867,7 @@ void ArmPrettyPrinter::printOpImmediate(
       os << "#:upper16:";
     // movw of an address of Thumb code: GNU as gives a label in Thumb code
     // its address without bit 0 (unless it is a function), so "label+1" when
-    // the original immediate is the label's low half + 1 (step 19).
+    // the original immediate is the label's low half + 1.
     if (inst.id == ARM_INS_MOV && s->Sym && op.type == ARM_OP_IMM) {
       const auto* Block = s->Sym->getReferent<gtirb::CodeBlock>();
       std::optional<gtirb::Addr> SymAddr = s->Sym->getAddress();
@@ -891,14 +885,9 @@ void ArmPrettyPrinter::printOpImmediate(
       }
     }
     // adr to Thumb code: the original target (aligned PC +/- offset) may be
-    // the label's address + 1; GNU as would compute the even address (step 19).
-    // Step 20: for any label, also functions and labels ddisasm put on data.
-    // GNU as adds 1 to an adr itself only when the target is a Thumb function
-    // that is already defined (its label comes before the adr): then the
-    // printer must write 1 less. Seen: forward "adr.w r1, FUN_22405" lost bit
-    // 0 (bluetoothds, lrms: needs +1); backward "adr.w r0, FUN_1fb0d" got it
-    // from GNU as (Cue_Application: needs +0); backward "adr.w r2, FUN_4bbad"
-    // whose original is even (application.bin: needs -1).
+    // the label's address + 1. GNU as adds 1 itself only when the target is a
+    // Thumb function defined before the adr, so the printed offset is the
+    // original bit 0 minus what GNU as adds (+1, 0 or -1).
     if (inst.id == ARM_INS_ADR && s->Sym) {
       std::optional<gtirb::Addr> SymAddr = s->Sym->getAddress();
       if (SymAddr) {
@@ -1036,7 +1025,7 @@ void ArmPrettyPrinter::printSymbolicData(
   // label in Thumb code its address without bit 0 unless the symbol is a
   // function (".type X, %function", printed for ELF type FUNC), so "label+1"
   // is printed when the original value is the label's address + 1 and the
-  // symbol is not a function (2026-12-02, step 19).
+  // symbol is not a function.
   const auto* S = std::get_if<gtirb::SymAddrConst>(&SEE.getSymbolicExpression());
   const gtirb::ByteInterval* BI = SEE.getByteInterval();
   if (S && S->Sym && Size == 4 && BI) {
